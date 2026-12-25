@@ -52,7 +52,7 @@ $reboot = $false
 $exitCode = 1
 $mutex = $null
 $mutexHeld = $false
-$ffArchive = $null
+$configFile = Join-Path $root 'dependencies.json'
 
 function Say([string]$message) { Write-Host $message }
 function Step([string]$message) { Write-Host "`n== $message ==" -ForegroundColor Cyan }
@@ -85,23 +85,6 @@ function Invoke-Probe([string]$file, [string]$arguments, [int]$timeoutMs = 45000
     } catch {
         return [pscustomobject]@{ Code = -1; Text = $_.Exception.Message }
     } finally { $p.Dispose() }
-}
-
-# Exactly the same search order as Tools.Resolve in the existing Program.cs.
-# Only the first matching executable on PATH is considered: the app would not
-# skip a broken first match and blindly use a later one.
-function Find-PathTool([string]$name) {
-    foreach ($item in ($env:Path -split ';')) {
-        $directory = $item.Trim().Trim('"')
-        if (-not $directory -or $directory -notmatch '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)') { continue }
-        try {
-            $directory = [IO.Path]::GetFullPath($directory)
-            if ($directory.TrimEnd([char[]]'\/') -ieq $bin.TrimEnd([char[]]'\/')) { continue }
-            $candidate = Join-Path $directory ($name + '.exe')
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
-        } catch { continue }
-    }
-    return $null
 }
 
 function Test-Tool([string]$name, [string]$file) {
@@ -161,14 +144,19 @@ function Test-Tool([string]$name, [string]$file) {
 
 function Inspect-Tool([string]$name) {
     $local = Join-Path $bin ($name + '.exe')
-    $l = Test-Tool $name $local
-    $system = if (-not $l.OK) { Find-PathTool $name } else { $null }
-    $s = Test-Tool $name $system
-    Say "$name"
-    Say "  bin : $($l.Detail)"
-    if ($l.OK) { Say '  PATH: not needed' } elseif ($system) { Say "  PATH: $system | $($s.Detail)" } else { Say '  PATH: not found' }
-    $mode = if ($l.OK) { 'local' } elseif ($s.OK) { 'system' } else { 'download' }
-    return [pscustomobject]@{ Name=$name; Local=$local; System=$system; LocalOK=$l.OK; SystemOK=$s.OK; Mode=$mode; Staged=$null }
+    $candidates = @($local) + @(Get-Command ($name + '.exe') -CommandType Application -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source })
+    foreach ($file in ($candidates | Select-Object -Unique)) {
+        $test = Test-Tool $name $file
+        if ($test.OK) {
+            # An incompatible local executable would shadow a working PATH executable.
+            if ($file -ine $local -and (Test-Path -LiteralPath $local)) {
+                return [pscustomobject]@{ Name=$name; Local=$local; Mode='system-copy'; Staged=$null; Resolved=$file }
+            }
+            Say "  $name : $($test.Detail) ($file)"
+            return [pscustomobject]@{ Name=$name; Local=$local; Mode='keep'; Staged=$null; Resolved=$file }
+        }
+    }
+    return [pscustomobject]@{ Name=$name; Local=$local; Mode='download'; Staged=$null; Resolved=$local }
 }
 
 function Get-Download([string]$url, [string]$destination) {
@@ -212,46 +200,140 @@ function Find-Extracted([string]$folder, [string]$name) {
     return $matches[0].FullName
 }
 
-function Get-FfmpegArchive {
-    if ($script:ffArchive) { return $script:ffArchive }
-    $url = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip'
-    $zip = Join-Path $stage 'ffmpeg.zip'
-    $hash = Get-Checksum ($url + '.sha256')
-    Get-Download $url $zip
-    Assert-Hash $zip $hash
-    $script:ffArchive = Join-Path $stage 'ffmpeg-extracted'
-    Expand-ToolZip $zip $script:ffArchive
-    return $script:ffArchive
+# Editable version selectors are distinct from the generated, trusted hashes.
+function Read-Config {
+    if (-not (Test-Path -LiteralPath $configFile -PathType Leaf)) { throw 'Missing dependencies.json.' }
+    $value = Get-Content -LiteralPath $configFile -Raw | ConvertFrom-Json
+    $patterns = [ordered]@{
+        deno = '^(?:latest|v?[0-9]+\.[0-9]+\.[0-9]+)$'
+        'yt-dlp' = '^(?:latest|[0-9]{4}\.[0-9]{2}\.[0-9]{2})$'
+        ffmpeg = '^(?:latest|[0-9]+\.[0-9]+(?:\.[0-9]+)?)$'
+        dotnetSdk = '^(?:latest|8\.0\.[0-9]+)$'
+    }
+    $selectors = [ordered]@{}
+    foreach ($name in $patterns.Keys) {
+        $entry = $value.PSObject.Properties[$name]
+        $version = 'latest'
+        $hash = ''
+        $algorithm = if ($name -eq 'dotnetSdk') { 'sha512' } else { 'sha256' }
+        if ($null -ne $entry) {
+            if ($entry.Value -isnot [pscustomobject]) { throw "Invalid dependency object: $name" }
+            foreach ($property in $entry.Value.PSObject.Properties) {
+                if ($property.Name -cnotin @('version', $algorithm)) { throw "Unknown dependency field: $name/$($property.Name)" }
+            }
+            $v = $entry.Value.PSObject.Properties['version']
+            $h = $entry.Value.PSObject.Properties[$algorithm]
+            if ($null -ne $v) { $version = $v.Value }
+            if ($null -ne $h) {
+                $pattern = if ($algorithm -eq 'sha512') { '^[a-fA-F0-9]{128}$' } else { '^[a-fA-F0-9]{64}$' }
+                if ($h.Value -isnot [string] -or $h.Value -notmatch $pattern) { throw "Invalid pinned checksum: $name" }
+                $hash = $h.Value.ToLowerInvariant()
+            }
+        }
+        if ($version -isnot [string] -or $version -cnotmatch $patterns[$name]) { throw "Invalid dependency version: $name" }
+        if ($name -eq 'deno' -and $version -ne 'latest' -and -not $version.StartsWith('v')) { $version = 'v' + $version }
+        $selectors[$name] = $version
+        $selectors["$name-$algorithm"] = $hash
+    }
+    return [pscustomobject]$selectors
+}
+
+
+
+function Get-StableFfmpegTag {
+    # The Gyan repository also publishes rolling git builds. Select only a
+    # stable, numeric release with the Windows essentials ZIP.
+    for ($page=1; $page -le 5; $page++) {
+        $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/GyanD/codexffmpeg/releases?per_page=100&page=$page" -UserAgent 'AnomicVhsTape-Setup/1.0' -Headers @{Accept='application/vnd.github+json'}
+        foreach ($release in @($releases)) {
+            $tag = [string]$release.tag_name
+            if ($release.draft -or $release.prerelease -or $tag -notmatch '^[0-9]+\.[0-9]+(?:\.[0-9]+)?$') { continue }
+            if (@($release.assets | Where-Object { $_.name -eq "ffmpeg-$tag-essentials_build.zip" }).Count -eq 1) { return $tag }
+        }
+        if (@($releases).Count -lt 100) { break }
+    }
+    throw 'No stable Gyan FFmpeg essentials ZIP found; specify an exact version in dependencies.json.'
+}
+
+# Only lock initialization or an intentional selector/lock refresh consults release metadata.
+function Get-ReleaseAsset([string]$repo, [string]$tag, [string]$assetName) {
+    $api = if ($tag) { "https://api.github.com/repos/$repo/releases/tags/$tag" }
+           else { "https://api.github.com/repos/$repo/releases/latest" }
+    $release = Invoke-RestMethod -Uri $api -UserAgent 'AnomicVhsTape-Setup/1.0' -Headers @{Accept='application/vnd.github+json'}
+    $resolvedTag = [string]$release.tag_name
+    if ($tag -and $resolvedTag -cne $tag) { throw "Unexpected release tag for $repo." }
+    $tag = $resolvedTag
+    if ($release.draft -or $release.prerelease) { throw "Not a stable release: $repo/$tag" }
+    if ($tag -notmatch '^[A-Za-z0-9._-]+$') { throw "Invalid release tag: $repo" }
+    $asset = @($release.assets | Where-Object { $_.name -eq $assetName })
+    if ($asset.Count -ne 1 -or $asset[0].digest -notmatch '^sha256:([a-fA-F0-9]{64})$') {
+        throw "Missing publisher release asset digest: $repo/$assetName"
+    }
+    $hash = $Matches[1]
+    $url = "https://github.com/$repo/releases/download/$tag/$assetName"
+    if ($asset[0].browser_download_url -cne $url) { throw "Unexpected release URL: $repo" }
+    return [pscustomobject]@{ version=$tag; url=$url; sha256=$hash }
+}
+
+function Get-SdkAsset([string]$selector) {
+    $metaFile = Join-Path $stage 'dotnet-releases.json'
+    Get-Download 'https://dotnetcli.blob.core.windows.net/dotnet/release-metadata/8.0/releases.json' $metaFile
+    $metadata = Get-Content -LiteralPath $metaFile -Raw | ConvertFrom-Json
+    $version = if ($selector -eq 'latest') { $metadata.'latest-sdk' } else { $selector }
+    if ($version -notmatch '^8\.0\.\d+$') { throw 'Invalid SDK version.' }
+    foreach ($release in $metadata.releases) {
+        $sdks = @()
+        if ($release.PSObject.Properties['sdks']) { $sdks += @($release.sdks) }
+        if ($release.PSObject.Properties['sdk']) { $sdks += @($release.sdk) }
+        foreach ($entry in $sdks) {
+            if ($null -eq $entry -or $entry.version -ne $version) { continue }
+            $asset = $entry.files | Where-Object { $_.rid -eq 'win-x64' -and $_.name -eq 'dotnet-sdk-win-x64.zip' } | Select-Object -First 1
+            if ($asset -and $asset.hash -match '^[a-fA-F0-9]{128}$' -and
+                $asset.url -match '^https://(?:builds\.dotnet\.microsoft\.com|download\.visualstudio\.microsoft\.com|dotnetcli\.blob\.core\.windows\.net)/') {
+                return [pscustomobject]@{ version=$version; url=$asset.url; sha512=$asset.hash }
+            }
+        }
+    }
+    throw 'Official .NET SDK checksum not found.'
+}
+
+function Resolve-Asset([string]$key) {
+    if ($script:assets.ContainsKey($key)) { return $script:assets[$key] }
+    $selector = $requested.PSObject.Properties[$key].Value
+    $tag = if ($selector -eq 'latest') { '' } else { $selector }
+    switch ($key) {
+        'deno' { $entry = Get-ReleaseAsset 'denoland/deno' $tag 'deno-x86_64-pc-windows-msvc.zip' }
+        'yt-dlp' { $entry = Get-ReleaseAsset 'yt-dlp/yt-dlp' $tag 'yt-dlp.exe' }
+        'ffmpeg' {
+            if (-not $tag) { $tag = Get-StableFfmpegTag }
+            $entry = Get-ReleaseAsset 'GyanD/codexffmpeg' $tag "ffmpeg-$tag-essentials_build.zip"
+        }
+        'dotnetSdk' { $entry = Get-SdkAsset $selector }
+    }
+    $algorithm = if ($key -eq 'dotnetSdk') { 'sha512' } else { 'sha256' }
+    $pin = $requested.PSObject.Properties["$key-$algorithm"].Value
+    if ($pin -and $pin -ine $entry.PSObject.Properties[$algorithm].Value) { throw "Pinned checksum mismatch: $key" }
+    $script:assets[$key] = $entry
+    return $entry
 }
 
 function Stage-Tool($plan) {
     $name = $plan.Name
-    $target = Join-Path $stage ($name + '.exe')
-    switch ($name) {
-        'deno' {
-            $url = 'https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip'
-            $zip = Join-Path $stage 'deno.zip'
-            $hash = Get-Checksum ($url + '.sha256sum')
-            Get-Download $url $zip
-            Assert-Hash $zip $hash
-            $folder = Join-Path $stage 'deno-extracted'
-            Expand-ToolZip $zip $folder
-            Copy-Item -LiteralPath (Find-Extracted $folder $name) -Destination $target
-        }
-        'yt-dlp' {
-            $url = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/'
-            $hash = Get-Checksum ($url + 'SHA2-256SUMS') 'yt-dlp.exe'
-            Get-Download ($url + 'yt-dlp.exe') $target
-            Assert-Hash $target $hash
-        }
-        default {
-            $folder = Get-FfmpegArchive
-            Copy-Item -LiteralPath (Find-Extracted $folder $name) -Destination $target
-        }
+    $key = if ($name -eq 'ffprobe') { 'ffmpeg' } else { $name }
+    $entry = Resolve-Asset $key
+    $download = Join-Path $stage ($key + $(if ($key -eq 'yt-dlp') {'.exe'} else {'.zip'}))
+    if (-not (Test-Path -LiteralPath $download)) { Get-Download $entry.url $download }
+    Assert-Hash $download $entry.sha256
+    $source = $download
+    if ($key -ne 'yt-dlp') {
+        $folder = Join-Path $stage ($key + '-extracted')
+        if (-not (Test-Path -LiteralPath $folder)) { Expand-ToolZip $download $folder }
+        $source = Find-Extracted $folder $name
     }
+    $target = Join-Path $stage ('install-' + $name + '.exe')
+    Copy-Item -LiteralPath $source -Destination $target
     $test = Test-Tool $name $target
     if (-not $test.OK) { throw "Downloaded $name failed validation: $($test.Detail)" }
-    Say "  Validated: $($test.Detail)"
     $plan.Staged = $target
 }
 
@@ -272,8 +354,7 @@ function Install-VCRuntime {
     elseif ($p.ExitCode -notin @(0,1638,-2147023258)) { throw "Visual C++ installer failed (exit $($p.ExitCode))." }
 }
 
-# A runtime-only dotnet.exe is not sufficient. Prefer installed .NET 8 SDKs,
-# then the nearest newer stable SDK major. Do not install Visual Studio.
+# A runtime-only dotnet.exe is not sufficient. Reuse only the locked SDK version.
 function Find-Sdk {
     $dirs = New-Object 'System.Collections.Generic.List[string]'
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
@@ -308,7 +389,7 @@ function Find-Sdk {
             if ($line -match '^\s*(\d+\.\d+\.\d+)\s+\[') {
                 $version = [version]$Matches[1]
                 Say "  Found SDK $version at $file"
-                if ($version.Major -ge 8) { $found += [pscustomobject]@{ File=$file; Version=$version; Major=$version.Major } }
+                if ($version.Major -eq 8) { $found += [pscustomobject]@{ File=$file; Version=$version; Major=$version.Major } }
             }
         }
     }
@@ -328,33 +409,12 @@ function Repair-NativeRuntime {
 
 function Install-Sdk {
     Step 'Installing local .NET 8 SDK'
-    Say 'No usable .NET 8 or newer SDK detected. Installing only the project SDK channel (8.0).'
-    $metaFile = Join-Path $stage 'dotnet-releases.json'
-    Get-Download 'https://dotnetcli.blob.core.windows.net/dotnet/release-metadata/8.0/releases.json' $metaFile
-    $metadata = Get-Content -LiteralPath $metaFile -Raw | ConvertFrom-Json
-    $latest = $metadata.'latest-sdk'
-    if ($latest -notmatch '^8\.0\.\d+$') { throw 'Invalid .NET 8 SDK version in release metadata.' }
-    $asset = $null
-    foreach ($release in $metadata.releases) {
-        $sdks = @()
-        if ($release.PSObject.Properties['sdks']) { $sdks += @($release.sdks) }
-        if ($release.PSObject.Properties['sdk']) { $sdks += @($release.sdk) }
-        foreach ($entry in $sdks) {
-            if ($null -ne $entry -and $entry.version -eq $latest) {
-                $asset = $entry.files | Where-Object { $_.rid -eq 'win-x64' -and $_.name -eq 'dotnet-sdk-win-x64.zip' } | Select-Object -First 1
-                if ($asset) { break }
-            }
-        }
-        if ($asset) { break }
-    }
-    if (-not $asset -or $asset.hash -notmatch '^[a-fA-F0-9]{128}$' -or
-        $asset.url -notmatch '^https://(?:builds\.dotnet\.microsoft\.com|download\.visualstudio\.microsoft\.com|dotnetcli\.blob\.core\.windows\.net)/') {
-        throw 'Official .NET SDK archive or SHA-512 checksum was not found.'
-    }
+    $asset = Resolve-Asset 'dotnetSdk'
+    $latest = $asset.version
     $zip = Join-Path $stage 'dotnet-sdk.zip'
     Get-Download $asset.url $zip
     $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA512).Hash
-    if ($actual -ine $asset.hash) { throw '.NET SDK SHA-512 mismatch; installation refused.' }
+    if ($actual -ine $asset.sha512) { throw '.NET SDK SHA-512 mismatch; installation refused.' }
     Say "  SHA-512 verified: $actual"
     $localRoot = Join-Path $root '.dotnet'
     $destination = Join-Path $localRoot $latest
@@ -402,19 +462,10 @@ function Confirm-Sdk($sdk) {
 # Downloads are verified in staging first. No copies of replaced files are saved.
 function Apply-Tool($plan) {
     $local = $plan.Local
-    if ($plan.Mode -eq 'local') { return }
+    if ($plan.Mode -eq 'keep') { return }
     $exists = Test-Path -LiteralPath $local
     if ($exists -and -not (Test-Path -LiteralPath $local -PathType Leaf)) {
         throw "Expected a file, found a directory: $local"
-    }
-    if ($plan.Mode -eq 'system') {
-        if ($exists) {
-            # An incompatible local executable would shadow the verified PATH tool.
-            Remove-Item -LiteralPath $local -Force
-            Say "  Removed incompatible local executable: $local"
-        }
-        Say "  Using PATH: $($plan.System)"
-        return
     }
     if (-not $plan.Staged) { throw "No verified download for $($plan.Name)." }
     if (-not (Test-Path -LiteralPath $bin -PathType Container)) { New-Item -ItemType Directory -Path $bin -Force | Out-Null }
@@ -453,6 +504,9 @@ try {
     Say '  OK Windows PowerShell and clipboard utility.'
     Say '  Visual Studio, Python and a separate .NET runtime are not required.'
     Say '  Setup installs dependencies only. Compile separately with publish.cmd.'
+    $script:assets = @{}
+    $requested = $null
+
     Step 'Detecting .NET SDK'
     $sdk = Find-Sdk
     if (-not $sdk -and $nativeSdkFailure -and -not $CheckOnly) {
@@ -461,7 +515,7 @@ try {
         $sdk = Find-Sdk
     }
     if ($sdk) { Say "  Selected SDK $($sdk.Version) at $($sdk.File) (no SDK download)." }
-    else { Say '  No compatible SDK detected; .NET 8 SDK is required.' }
+    else { Say '  No compatible .NET 8 SDK detected; it will be installed.' }
 
     $plans = @{}
     Step 'Detecting external tools'
@@ -470,14 +524,14 @@ try {
     foreach ($name in $toolNames) {
         $entry = $plans[$name]
         switch ($entry.Mode) {
-            'local' { Say "  $name : KEEP local" }
-            'system' { Say "  $name : USE system PATH (no download)" }
+            'keep' { Say "  $name : KEEP $($entry.Resolved)" }
+            'system-copy' { Say "  $name : remove incompatible local shadow; use system executable" }
             'download' { Say "  $name : DOWNLOAD to bin" }
         }
     }
     if ($CheckOnly) {
         if (-not $sdk -or
-            @($plans.Values | Where-Object { $_.Mode -eq 'download' -or ($_.Mode -eq 'system' -and (Test-Path -LiteralPath $_.Local)) }).Count -gt 0) {
+            @($plans.Values | Where-Object { $_.Mode -ne 'keep' }).Count -gt 0) {
             Say 'Setup changes are required. No dependency files were changed.'
             $exitCode = 2
         } else {
@@ -488,6 +542,7 @@ try {
         }
     } else {
         New-Item -ItemType Directory -Path $stage -Force | Out-Null
+        if (-not $sdk -or @($plans.Values | Where-Object { $_.Mode -eq 'download' }).Count -gt 0) { $requested = Read-Config }
         if (-not $sdk) { $sdk = Install-Sdk }
         Step 'Verifying SDK'
         Confirm-Sdk $sdk
@@ -501,14 +556,14 @@ try {
                 # Install each validated dependency immediately so a later download
                 # can fail without losing already completed installations.
                 Apply-Tool $entry
-            } elseif ($entry.Mode -eq 'system') {
-                Apply-Tool $entry
+            } elseif ($entry.Mode -eq 'system-copy') {
+                Remove-Item -LiteralPath $entry.Local -Force
             } else { Say "$name : skipped (already usable)" }
         }
         Step 'Final tool verification'
         foreach ($name in $toolNames) {
             $local = Join-Path $bin ($name + '.exe')
-            $resolved = if (Test-Path -LiteralPath $local -PathType Leaf) { $local } else { Find-PathTool $name }
+            $resolved = $plans[$name].Resolved
             $test = Test-Tool $name $resolved
             if (-not $test.OK) { throw "Final check failed for $name : $($test.Detail)" }
             Say "  OK $name : $($test.Detail)"
@@ -516,7 +571,7 @@ try {
         }
         if ($reboot) { Say 'Windows reported that a restart may be needed.' }
         Step 'Setup complete'
-        Say 'All dependencies are ready. Run scripts\publish.cmd to build the application.'
+        Say 'All dependencies are ready. Run cmd\publish.cmd to build the application.'
         Say 'AnomicVhsTape.exe and global PATH settings were not changed.'
         $exitCode = 0
     }
