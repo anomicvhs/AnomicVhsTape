@@ -321,19 +321,33 @@ sealed class RobloxClient : IDisposable
         }
     }
 
-    public Task<string> WaitForDecal(string operation, int timeout) => Poll(async () =>
+    public async Task<(string Id, string Type)> WaitForAsset(string operation, int timeout)
     {
-        var result = await GetJson($"{Assets}/operations/{operation}");
-        if (!(result.TryGetProperty("done", out var done) && done.ValueKind == JsonValueKind.True)) return null;
-        if (result.TryGetProperty("response", out var response) && response.ValueKind == JsonValueKind.Object
-            && response.TryGetProperty("assetId", out var asset))
-            return NumericId(asset.ToString());
-        var code = "unknown";
-        if (result.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object
-            && error.TryGetProperty("code", out var c))
-            code = c.ToString();
-        throw new RobloxError($"Roblox upload operation failed (code {code}).");
-    }, timeout, "upload operation");
+        var raw = await Poll(async () =>
+        {
+            var result = await GetJson($"{Assets}/operations/{operation}");
+            if (!(result.TryGetProperty("done", out var done) && done.ValueKind == JsonValueKind.True)) return null;
+            if (result.TryGetProperty("response", out var response) && response.ValueKind == JsonValueKind.Object
+                && response.TryGetProperty("assetId", out _))
+                return response.GetRawText();
+            var code = "unknown";
+            if (result.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object
+                && error.TryGetProperty("code", out var c))
+                code = c.ToString();
+            throw new RobloxError($"Roblox upload operation {operation} failed (code {code}).");
+        }, timeout, "upload operation");
+
+        using var doc = JsonDocument.Parse(raw);
+        var asset = doc.RootElement;
+        var id = NumericId(asset.GetProperty("assetId").ToString());
+        var type = asset.TryGetProperty("assetType", out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString() : null;
+
+        // A Decal submission can return an Image directly. Never infer the asset type from the request.
+        if (type is not ("Image" or "Decal"))
+            throw new RobloxError($"Upload operation {operation} returned asset {id} with unexpected asset type '{type ?? "(missing)"}'.");
+        return (id, type);
+    }
 
     public async Task<string> WaitForImage(string decal, int timeout)
     {
@@ -1263,9 +1277,9 @@ static class Program
         void ShowUploadProgress()
         {
             var submitted = state.Frames.Values.Count(f => f.Operation != null || f.DecalId != null || f.ImageId != null);
-            var decals = state.Frames.Values.Count(f => f.DecalId != null || f.ImageId != null);
+            var assets = state.Frames.Values.Count(f => f.DecalId != null || f.ImageId != null);
             var images = state.Frames.Values.Count(f => f.ImageId != null);
-            Ui.Bar($"Submitted {submitted}/{state.Count} | Decals {decals}/{state.Count} | Image IDs", images, state.Count);
+            Ui.Bar($"Submitted {submitted}/{state.Count} | Assets {assets}/{state.Count} | Image IDs", images, state.Count);
         }
 
         void Save(int number, Action<FrameEntry> change)
@@ -1343,13 +1357,28 @@ static class Program
             save(number, x => { x.Operation = operation; x.Submitting = false; });
         }
 
-        if (entry.DecalId == null)
+        // Recheck the operation even if a decal ID was saved by an older version:
+        // it may actually be an Image ID. This also repairs existing incomplete uploads.
+        if (entry.Operation != null)
         {
-            var decal = await client.WaitForDecal(entry.Operation!, timeout);
-            save(number, x => x.DecalId = decal);
+            var (id, type) = await client.WaitForAsset(entry.Operation, timeout);
+            if (entry.DecalId != null && entry.DecalId != id)
+                throw new RobloxError($"Upload operation {entry.Operation} returned asset {id}, but the saved asset ID is {entry.DecalId}.");
+
+            if (type == "Image")
+            {
+                save(number, x => { x.DecalId = null; x.ImageId = id; x.Moderated = null; });
+                return;
+            }
+
+            if (entry.DecalId == null)
+                save(number, x => x.DecalId = id);
         }
 
-        var image = await client.WaitForImage(entry.DecalId!, timeout);
+        if (entry.DecalId == null)
+            throw new RobloxError("No decal ID or completed image ID was returned by the upload operation.");
+
+        var image = await client.WaitForImage(entry.DecalId, timeout);
         save(number, x => x.ImageId = image);
     }
 
