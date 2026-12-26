@@ -12,7 +12,13 @@ if not exist "%tar%" (
     echo ERROR: Windows tar.exe is missing.
     goto :finish
 )
-if not exist "%root%\bin\." (
+rem Use the directory attribute rather than appending a slash or dot.
+set "bin_attrs="
+set "exe_attrs="
+set "zip_attrs="
+for %%F in ("%root%\bin") do set "bin_attrs=%%~aF"
+for %%F in ("%root%\AnomicVhsTape.exe") do set "exe_attrs=%%~aF"
+if /i not "%bin_attrs:~0,1%"=="d" (
     echo ERROR: Missing bin directory. Run setup.cmd first.
     goto :finish
 )
@@ -20,11 +26,12 @@ if not exist "%root%\AnomicVhsTape.exe" (
     echo ERROR: Missing AnomicVhsTape.exe. Run publish.cmd first.
     goto :finish
 )
-if exist "%root%\AnomicVhsTape.exe\." (
+if /i "%exe_attrs:~0,1%"=="d" (
     echo ERROR: AnomicVhsTape.exe is a directory, not an executable.
     goto :finish
 )
-if exist "%destination%\." (
+if exist "%destination%" for %%F in ("%destination%") do set "zip_attrs=%%~aF"
+if /i "%zip_attrs:~0,1%"=="d" (
     echo ERROR: A directory exists at the intended ZIP path.
     goto :finish
 )
@@ -64,8 +71,8 @@ echo ERROR: Packaging failed.
 goto :cleanup
 
 :cleanup
-if defined stage if exist "%stage%\." rmdir /s /q "%stage%"
-if defined stage if exist "%stage%\." echo WARNING: Could not remove "%stage%".
+if defined stage if exist "%stage%" rmdir /s /q "%stage%"
+if defined stage if exist "%stage%" echo WARNING: Could not remove "%stage%".
 
 :finish
 echo(
