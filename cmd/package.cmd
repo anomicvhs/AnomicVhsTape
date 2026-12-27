@@ -36,7 +36,7 @@ if /i "%zip_attrs:~0,1%"=="d" (
     goto :finish
 )
 
-rem Create only fresh placeholders. Never copy the local cookie or tapes.
+rem Create only fresh empty directories. Never copy real profiles or tapes.
 :make_stage
 set "stage=%root%\.package-%RANDOM%-%RANDOM%-%RANDOM%"
 if exist "%stage%" goto :make_stage
@@ -47,13 +47,13 @@ if errorlevel 1 (
 )
 mkdir "%stage%\tapes"
 if errorlevel 1 goto :failed
-type nul > "%stage%\ROBLOSECURITY.txt"
+mkdir "%stage%\profiles"
 if errorlevel 1 goto :failed
 
 echo Packaging AnomicVhsTape...
 
 rem Explicitly include only the selected inputs and the empty placeholders.
-"%tar%" -a -cf "%stage%\AnomicVhsTape.zip" -C "%root%" bin AnomicVhsTape.exe -C "%stage%" tapes ROBLOSECURITY.txt
+"%tar%" -a -cf "%stage%\AnomicVhsTape.zip" -C "%root%" bin AnomicVhsTape.exe -C "%stage%" tapes profiles
 if errorlevel 1 goto :failed
 
 rem Check the new archive before replacing any existing ZIP.
