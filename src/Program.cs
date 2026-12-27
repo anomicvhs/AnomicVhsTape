@@ -148,7 +148,7 @@ class FrameEntry
 class VhsState
 {
     public int Version { get; set; } = 1;
-    public string Source { get; set; } = "";      // "vhs-tape.mp4|length|lastWriteTicks"
+    public string Source { get; set; } = "";      // "absolutePath|length|lastWriteTicks"
     public string Fps { get; set; } = "";
     public int Count { get; set; }
     public int? RequestedCount { get; set; } // 0 means no frame limit; null is legacy state
@@ -233,20 +233,10 @@ sealed class Tape
 
     public void Save() => Program.AtomicWrite(StatePath, JsonSerializer.Serialize(State, JsonOptions) + "\n");
 
-    public string Source()
-    {
-        foreach (var name in new[] { "vhs-tape.mp4", "vhs-tape.gif" })
-        {
-            var path = Path.Combine(Root, name);
-            if (File.Exists(path)) return path;
-        }
-        throw new AppError("Place vhs-tape.mp4 or vhs-tape.gif in the tape directory first.");
-    }
-
     public static string Identify(string path)
     {
         var f = new FileInfo(path);
-        return $"{f.Name}|{f.Length}|{f.LastWriteTimeUtc.Ticks}";
+        return $"{f.FullName}|{f.Length}|{f.LastWriteTimeUtc.Ticks}";
     }
 
     public Target Regular() => new("regular", Frames, Ids,
@@ -1127,7 +1117,7 @@ sealed class Options
             if (Values.ContainsKey(key)) throw new AppError($"Duplicate option --{key}.");
             bool grid = key.Equals("grid", StringComparison.OrdinalIgnoreCase);
             bool gridPair = grid && (args[0].Equals("frames", StringComparison.OrdinalIgnoreCase)
-                || (i + 1 < args.Length && !args[i+1].StartsWith("--", StringComparison.Ordinal)));
+                || (i + 1 < args.Length && int.TryParse(args[i+1], NumberStyles.Integer, CultureInfo.InvariantCulture, out _)));
             bool flag = key.Equals("reupload", StringComparison.OrdinalIgnoreCase)
                 || key.Equals("status", StringComparison.OrdinalIgnoreCase) || key.Equals("full", StringComparison.OrdinalIgnoreCase) || (grid && !gridPair);
             bool pair = key.Equals("tile", StringComparison.OrdinalIgnoreCase) || gridPair;
@@ -1295,25 +1285,30 @@ static class Program
     const string Usage = """
         AnomicVhsTape
           help
-          frames [--count N] [--fps N] [--grid COLUMNS ROWS]
-          upload [--count N] [--fps N] [--grid [COLUMNS ROWS]] [--batch N] [--timeout SECONDS] [--reupload] [--status]
+          frames PATH [--count N] [--fps N] [--grid COLUMNS ROWS]
+          upload [PATH] [--count N] [--fps N] [--grid [COLUMNS ROWS]] [--batch N] [--timeout SECONDS] [--reupload] [--status]
           remove-moderated
           status
           copy [--tile COLUMN ROW]
-          probe [PATH]
+          probe PATH
           add-profile
           remove-profile USERID [USERID ...]
           list-profiles
-          yt-download URL [--quality best|HEIGHT]
+          yt-download URL [--quality best|HEIGHT] [--path DIRECTORY] [--name NAME]
           yt-probe URL [--full]
           crop-square PATH
           resize PATH WIDTH HEIGHT
 
         Frames: --count alone samples the entire video; --fps alone uses the entire video.
-        Together, --count and --fps take the first N frames at the specified FPS.
+        Together, --count and --fps take up to the first N frames at the specified FPS.
+        If the source ends early, keep all extracted frames.
         With neither option, use the source average FPS.
+        PATH accepts any video or animated image readable by FFmpeg (relative or absolute).
         Upload defaults to 10 concurrent frames per profile. --status checks moderation once.
-        Upload extraction options create frames or resume a matching saved extraction.
+        Upload with PATH creates frames or resumes a matching saved extraction.
+        Upload without PATH uses existing frames; extraction options require PATH.
+        yt-download saves MP4 in the current directory unless --path is specified.
+        --name overrides yt-dlp's default title [id] filename; .mp4 is added if needed.
         add-profile securely prompts for a cookie and discovers its user ID.
 
         Select a tape with cd into tapes/<name>. Create it with mkdir first.
@@ -1349,7 +1344,7 @@ static class Program
             switch (args[0].ToLowerInvariant())
             {
                 case "help": case "--help": case "-h": Console.WriteLine(Usage); break;
-                case "yt-download": await Download(new Options(args, 1, "quality"), cancellation); break;
+                case "yt-download": await Download(new Options(args, 1, "quality", "path", "name"), cancellation); break;
                 case "yt-probe": await YtProbe(new Options(args, 1, "full"), cancellation); break;
                 case "crop-square": await TransformVideo(new Options(args, 1), true, cancellation); break;
                 case "resize": await TransformVideo(new Options(args, 1), false, cancellation); break;
@@ -1497,6 +1492,24 @@ static class Program
         Console.WriteLine("[info] Method estimates video handling; audio may require separate conversion. Use --full for every source format.");
     }
 
+    static string? DownloadName(Options o)
+    {
+        var name = o.Get("name");
+        if (name == null) return null;
+        // A filename only: directory selection is handled separately by --path.
+        if (string.IsNullOrWhiteSpace(name) || name is "." or ".."
+            || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
+            || name.Any(ch => ch < 32 || "<>:\"/\\|?*".Contains(ch))
+            || name.EndsWith(' ') || name.EndsWith('.'))
+            throw new AppError("--name expects a valid filename, without a directory.");
+        if (!name.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)) name += ".mp4";
+        var stem = Path.GetFileNameWithoutExtension(name);
+        if (string.IsNullOrWhiteSpace(stem) ||
+            Regex.IsMatch(name, @"^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+            throw new AppError("--name expects a valid filename.");
+        return name;
+    }
+
     static async Task Download(Options o, CancellationToken cancellation)
     {
         var url = Url(o);
@@ -1508,13 +1521,20 @@ static class Program
                 throw new AppError("--quality needs best or a positive height such as 720.");
             format = $"bv*[height={height}]+ba/b[height={height}]/bv[height={height}]";
         }
-        var tape = Tape.Current();
-        using var lk = tape.Lock();
-        Directory.CreateDirectory(tape.Assets);
+        var customName = DownloadName(o);
+        var directoryOption = o.Get("path");
+        if (directoryOption != null && string.IsNullOrWhiteSpace(directoryOption))
+            throw new AppError("--path expects a directory.");
+        var directory = Path.GetFullPath(directoryOption ?? Directory.GetCurrentDirectory());
+        Directory.CreateDirectory(directory);
+        if (customName != null && File.Exists(Path.Combine(directory, customName)))
+            throw new AppError("Output already exists: " + Path.Combine(directory, customName));
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(url + "|" + quality)))[..16].ToLowerInvariant();
         // Stable staging directory permits yt-dlp .part resume after cancellation; it never replaces the final MP4 early.
-        var stage = Path.Combine(tape.Assets, ".download-" + key);
+        var stage = Path.Combine(directory, ".download-" + key);
         Directory.CreateDirectory(stage);
+        // Protect the staged files from overlapping downloads for this URL and quality.
+        using var downloadLock = new FileStream(Path.Combine(stage, ".lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         var manifest = Path.Combine(stage, "result.txt"); File.Delete(manifest);
         var args = new List<string> { "--ignore-config", "--no-playlist", "--no-overwrites", "--no-simulate", "--no-quiet", "--progress",
             "-f", format, "-S", "res,fps,ext:mp4:m4a", "--merge-output-format", "mp4/mkv",
@@ -1534,9 +1554,10 @@ static class Program
         var source = Path.GetFullPath(downloaded);
         if (!string.Equals(Path.GetDirectoryName(source), Path.GetFullPath(stage), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
             || !File.Exists(source)) throw new AppError("yt-dlp did not report a valid staged media file.");
-        var output = Path.Combine(tape.Assets, Path.GetFileNameWithoutExtension(source) + ".mp4");
+        var output = Path.Combine(directory, customName ?? Path.GetFileNameWithoutExtension(source) + ".mp4");
         if (File.Exists(output))
         {
+            if (customName != null) throw new AppError("Output already exists: " + output + ". Download retained.");
             var existing = await MediaInfo(output, cancellation);
             var existingVideo = FirstVideo(existing);
             var desiredInfo = await MediaInfo(source, cancellation);
@@ -1590,7 +1611,17 @@ static class Program
             finally { Ui.End(); File.Delete(converted); }
         }
         Console.WriteLine("[yt-download] Saved: " + output);
-        try { Directory.Delete(stage, true); }
+        try
+        {
+            // Delete staged data while holding the lock; never recursively delete after releasing it.
+            var lockPath = Path.Combine(stage, ".lock");
+            foreach (var file in Directory.EnumerateFiles(stage))
+                if (file != lockPath) File.Delete(file);
+            foreach (var folder in Directory.EnumerateDirectories(stage)) Directory.Delete(folder, true);
+            downloadLock.Dispose();
+            File.Delete(lockPath);
+            Directory.Delete(stage);
+        }
         catch (IOException) { Console.WriteLine("[yt-download] Warning: temporary download directory retained."); }
         catch (UnauthorizedAccessException) { Console.WriteLine("[yt-download] Warning: temporary download directory retained."); }
     }
@@ -1721,8 +1752,7 @@ static class Program
 
     static async Task Probe(Options o, CancellationToken cancellation)
     {
-        if (o.Positional.Count > 1) throw new AppError("Usage: probe [PATH]");
-        var path = o.Positional.Count == 0 ? Tape.Current().Source() : Path.GetFullPath(o.Positional[0]);
+        var path = MediaPath(o, "Usage: probe PATH");
         var info = await MediaInfo(path, cancellation);
         Console.WriteLine("[probe] File: " + Path.GetFileName(path));
         Console.WriteLine("[probe] Path: " + path);
@@ -1782,13 +1812,21 @@ static class Program
 
     sealed record FrameRequest(string Source, string Identity, string Fps, int Count, bool Grid, int Columns, int Rows, bool SampleThroughout, string Filter);
 
-    static async Task<FrameRequest> ReadFrameRequest(Tape tape, Options o, CancellationToken cancellation)
+    static string MediaPath(Options o, string usage)
+    {
+        if (o.Positional.Count != 1) throw new AppError(usage);
+        var path = Path.GetFullPath(o.Positional[0]);
+        if (!File.Exists(path)) throw new AppError("File not found: " + path);
+        return path;
+    }
+
+    static async Task<FrameRequest> ReadFrameRequest(Options o, CancellationToken cancellation)
     {
         var grid = o.Has("grid");
         var (columns, rows) = grid ? Pair(o.Get("grid")!) : (1, 1);
         if ((long)columns * rows > 256) throw new AppError("At most 256 tiles are supported.");
         var count = o.PositiveInt("count", 0);
-        var source = tape.Source();
+        var source = MediaPath(o, "Provide one media file path.");
         var identity = Tape.Identify(source);
         bool sampleThroughout = count > 0 && !o.Has("fps");
         string fps, filter;
@@ -1838,9 +1876,9 @@ static class Program
 
     static async Task Frames(Tape tape, Options o, CancellationToken cancellation)
     {
-        NoPositionals(o);
+        if (o.Positional.Count != 1) throw new AppError("Usage: frames PATH [--count N] [--fps N] [--grid COLUMNS ROWS]");
         using var lk = tape.Lock();
-        await ExtractFrames(tape, await ReadFrameRequest(tape, o, cancellation), cancellation);
+        await ExtractFrames(tape, await ReadFrameRequest(o, cancellation), cancellation);
     }
 
     static async Task ExtractFrames(Tape tape, FrameRequest request, CancellationToken cancellation)
@@ -1902,7 +1940,7 @@ static class Program
             else
             {
                 args.AddRange(new[] { "-map", "0:V:0", "-vf", filter, "-threads:v", "1" });
-                if (source.EndsWith(".gif", StringComparison.OrdinalIgnoreCase)) args.AddRange(new[] { "-pix_fmt", "rgba" });
+                if (Field(video, "codec_name") == "gif") args.AddRange(new[] { "-pix_fmt", "rgba" });
                 if (count > 0) args.AddRange(new[] { "-frames:v", count.ToString(CultureInfo.InvariantCulture) });
                 args.AddRange(new[] { "-start_number", "1", Path.Combine(temp, "frame-%d.png") });
             }
@@ -1923,10 +1961,12 @@ static class Program
                 var t = new Target(grid ? $"tile-{col}-{row}" : "regular", temp, "", state, col, row);
                 var files = FindFrames(t);
                 var numbers = files.Keys.ToArray();
-                if (numbers.Length == 0 || (count > 0 && numbers.Length != count)
+                // Explicit FPS makes --count a cap, not a required minimum.
+                // Count-only sampling must still produce exactly the requested count.
+                if (numbers.Length == 0 || (count > 0 && (sampleThroughout ? numbers.Length != count : numbers.Length > count))
                     || !numbers.SequenceEqual(Enumerable.Range(1, numbers.Length))
                     || (expected != null && !numbers.SequenceEqual(expected)))
-                    throw new AppError(count > 0 && numbers.Length < count ? $"Source only produced {numbers.Length} frames at {fps} FPS; requested {count}. Previous frames were preserved." : "FFmpeg did not produce the expected sequence of frames.");
+                    throw new AppError("FFmpeg did not produce the expected sequence of frames. Previous frames were preserved.");
                 expected = numbers;
                 foreach (var (n, file) in files)
                 {
@@ -1952,6 +1992,8 @@ static class Program
             long actual = (long)expected!.Length * tileCount;
             Ui.Draw(new[] { Ui.Progress("[frames]", actual, actual, actual / Math.Max(0.001, clock.Elapsed.TotalSeconds), unit, clock.Elapsed, final: true) });
             Ui.End();
+            if (count > 0 && !sampleThroughout && expected.Length < count)
+                Console.WriteLine($"[frames] End of source: {expected.Length} of up to {count} frames{(grid ? " per tile" : "")} extracted.");
             if (grid) Console.WriteLine($"[frames] {expected.Length} frames per tile ({actual} PNGs)");
         }
         finally { Ui.End(); if (Directory.Exists(temp)) Directory.Delete(temp, true); }
@@ -2013,7 +2055,14 @@ static class Program
 
     static async Task Upload(Tape tape, Options o, CancellationToken cancellation)
     {
-        NoPositionals(o);
+        if (o.Positional.Count > 1) throw new AppError("Usage: upload [PATH] [options]");
+        bool grid = o.Has("grid");
+        bool gridDimensions = grid && o.Get("grid") != "true";
+        bool extract = o.Positional.Count == 1;
+        if (!extract && (o.Has("count") || o.Has("fps") || gridDimensions))
+            throw new AppError("Provide a media file path when using extraction options with upload.");
+        if (extract && grid && !gridDimensions)
+            throw new AppError("When extracting a grid during upload, provide --grid COLUMNS ROWS.");
         int batch = o.PositiveInt("batch", 10);
         int timeout = o.PositiveInt("timeout", 180);
         if (timeout > 2147483) throw new AppError("--timeout is too large.");
@@ -2023,14 +2072,10 @@ static class Program
         ProfileClients? profiles = null;
         try
         {
-            bool grid = o.Has("grid");
-            bool gridDimensions = grid && o.Get("grid") != "true";
-            bool extract = o.Has("count") || o.Has("fps") || gridDimensions;
             bool reupload = o.Has("reupload");
             if (extract)
             {
-                if (grid && !gridDimensions) throw new AppError("When extracting a grid during upload, provide --grid COLUMNS ROWS.");
-                var request = await ReadFrameRequest(tape, o, cancellation);
+                var request = await ReadFrameRequest(o, cancellation);
                 bool exists = grid ? tape.State.Grid != null : tape.State.Regular != null;
                 if (exists)
                 {
