@@ -96,10 +96,3 @@ remux or transcode handling. `yt-probe URL --full` passes through `yt-dlp -F`.
 compatible codecs into MP4 and transcodes when needed (odd source dimensions may be padded by one pixel to permit H.264/yuv420p encoding). The staged partial download
 is retained if interrupted; final output is only moved into the assets directory
 when successful. Download only media that you are authorized to use.
-
-## Verification
-
-The included `tests/smoke.ps1` is an offline Windows smoke test for the published
-executable. No Roblox session or external downloads are needed. Live Roblox
-responses and the interactive Windows renderer still require testing with your
-own environment and authorized account; API error codes and restrictions can vary.
