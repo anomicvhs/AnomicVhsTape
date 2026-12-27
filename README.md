@@ -6,8 +6,7 @@ and copying image IDs.
 
 ## Release status
 
-v2.1.0 is a pre-release. No automated test suite is included; full end-to-end
-validation is pending.
+v2.1.0 is the latest public release. No automated test suite is currently included.
 
 ## Build and run
 
