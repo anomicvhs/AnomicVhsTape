@@ -1,55 +1,105 @@
-# AnomicVhsTape
+# AnomicVhsTape v2
 
-A Windows command-line tool for converting videos and GIFs into frames, uploading them to Roblox and exporting their image IDs.
+A Windows command-line tool for extracting image sequences from videos and GIFs,
+uploading them to Roblox, checking moderation, and copying image IDs.
 
-## Installation
+## Build and run
 
-There are two ways to obtain the application on Windows 10 or 11 (x64):
+1. Extract the source archive on Windows 10 or 11 (x64).
+2. Run `cmd/setup.cmd` to install or reuse the .NET SDK, FFmpeg, FFprobe, yt-dlp and Deno.
+3. Run `cmd/publish.cmd` to create the self-contained `AnomicVhsTape.exe`.
+4. Launch the executable. It opens native Windows PowerShell with the AnomicVhsTape commands.
+5. Create or select a folder under `tapes/`, and place `vhs-tape.mp4` or `vhs-tape.gif` inside it.
 
-**Prebuilt release:** Download the ready-to-use ZIP from the Releases section, extract it and launch `AnomicVhsTape.exe` without having to build the application locally.
+The project targets .NET 8 and retains the original ZstdSharp dependency.
+The colored live progress renderer uses the standard .NET console; no new NuGet dependency is needed.
 
-**Build locally:** If you prefer not to rely on a precompiled executable, you can inspect the source code and build the application yourself. Download and extract the source code, then follow these steps.
+## Accounts
 
-1. Double-click `cmd/setup.cmd`. It checks for compatible installations of .NET SDK, FFmpeg, FFprobe, yt-dlp and Deno. Existing compatible dependencies are reused, while missing or incompatible ones are downloaded and cryptographically verified. Download versions and optional checksums can be configured in `dependencies.json`.
-2. Double-click `cmd/publish.cmd`. It compiles the source code using the .NET SDK available on PATH and creates a standalone `AnomicVhsTape.exe` in the project directory.
-3. Launch the executable.
+Run `add-profile` and enter your cookie at the masked prompt. The application
+retrieves the user ID automatically and stores the cookie as `profiles/USERID.txt`.
+Adding the same user replaces the saved cookie. You can manually remove these TXT
+files or use `remove-profile USERID [USERID ...]`. `list-profiles` reports live
+account information and authentication status; a working cookie does not guarantee
+upload permission.
 
-Both CMD files open a console showing progress, results and any errors. Press a key when prompted to close the console. If publishing cannot locate the SDK, ensure that the directory containing `dotnet.exe` is on PATH.
+**Keep cookies private.** They are stored in plaintext on disk and must not be
+shared or committed. `profiles/` is excluded by `.gitignore`, and `cmd/package.cmd`
+packages only an empty profiles directory (not real credentials). The old v1
+`ROBLOSECURITY.txt` is no longer used: register your authorized accounts again.
+Never paste a cookie into the shell command itself. Only use accounts and assets
+that you are authorized to use, and respect Roblox moderation and rate limits.
 
-## How to use
+## Commands
 
-1. Open the `tapes` folder in File Explorer and create a separate folder for each tape (for example, `My Tape`).
-2. Place an MP4 video or GIF inside that folder. It must be named `vhs-tape.mp4` or `vhs-tape.gif`, respectively. Convert other video formats to MP4 before generating frames.
-3. Launch `AnomicVhsTape.exe` and select your tape by entering:
+```text
+help
+frames [--count N] [--fps N] [--grid COLUMNS ROWS]
+upload [--count N] [--fps N] [--grid [COLUMNS ROWS]] [--batch N] [--timeout SECONDS] [--reupload] [--status]
+remove-moderated
+status
+copy [--tile COLUMN ROW]
+probe [PATH]
+add-profile
+remove-profile USERID [USERID ...]
+list-profiles
+yt-download URL [--quality best|HEIGHT]
+yt-probe URL [--full]
+crop-square PATH
+resize PATH WIDTH HEIGHT
+```
 
-   ```powershell
-   cd "My Tape"
-   ```
+### Frame extraction
 
-   The `cd` command changes the current working directory. Use `cd ..` to return to the parent folder and select another tape. Commands operate on the selected tape directory.
+- `frames --count 100`: samples 100 frames across the full video.
+- `frames --count 100 --fps 10`: first 100 frames at 10 fps (fails if too short).
+- `frames --fps 10`: entire video at 10 fps.
+- `frames`: entire video at source average FPS.
+- `--grid 3 3`: splits each frame into 9 PNG tiles.
 
-4. To upload frames, place your own Roblox session cookie in `ROBLOSECURITY.txt` next to the executable. Using a separate Roblox account (burner account) is recommended. Your cookie grants access to the account, so never share it with anyone.
-
-Enter `help` at any time to see the available commands and their options.
-
-| Command | Description |
-| --- | --- |
-| `help` | Display the available commands and options. |
-| `frames` | Convert the source into frames by count or FPS; optionally split frames into a grid. |
-| `upload` | Upload generated frames to Roblox. Supports batch sizes and reuploading. |
-| `status` | Check the moderation status of uploaded frames. |
-| `remove-moderated` | Remove moderated frames from the exported results. |
-| `copy` | Copy exported image IDs to the clipboard. |
-| `yt-download` | Download a YouTube video into the tape's assets folder. |
-| `yt-probe` | Inspect available video formats and quality. |
-| `crop-square` | Crop a video into a square. |
-| `resize` | Resize a video to the specified width and height. |
-
-Example workflow inside a selected tape:
+### Upload and moderation
 
 ```powershell
-frames --count 100
-upload --batch 25
-status
+add-profile
+cd "My Tape"
+upload --count 100 --fps 10 --status
 copy
 ```
+
+Default batch is 10 concurrent frame uploads per profile; default upload timeout is
+180 seconds. Upload reads a fixed snapshot of the profile TXT files, with separate
+workers and a shared rate-limit cooldown for the affected API host. Profile changes
+on disk take effect only in a subsequent command. Existing image IDs and unfinished
+operation ownership are checkpointed in `vhs-tape.json`; unrelated eligible workers
+can finish if a profile fails. Unknown submission outcomes are preserved rather
+than automatically resubmitted. `Ctrl+C` saves known upload progress.
+
+The existing tape must match one-pass extraction options for resumption. To replace
+an extraction deliberately, run `frames` separately. Native v1 metadata (schema 2)
+can still be read; older frame states do not have the new extraction-request flags,
+so use plain `upload` to resume old frames or explicitly regenerate them.
+
+`status` distinguishes uploaded, not uploaded, approved, moderated and pending IDs.
+`copy` works on partial uploads; grid copying uses only positions shared by all
+existing tile lists. `remove-moderated` removes confirmed moderated PNGs and
+synchronized grid positions, reporting only the number removed plus important
+warnings if checks were unavailable. Review status and unavailable results are not
+assumed to be rejection. The app does not resubmit moderated material through a
+different profile.
+
+### Media tools
+
+`probe` inspects the tape source, or another local file when a path is supplied.
+`yt-probe URL` shows a yt-dlp-style MP4-oriented listing with estimated native,
+remux or transcode handling. `yt-probe URL --full` passes through `yt-dlp -F`.
+`yt-download` selects the requested quality, stages the downloaded media, remuxes
+compatible codecs into MP4 and transcodes when needed (odd source dimensions may be padded by one pixel to permit H.264/yuv420p encoding). The staged partial download
+is retained if interrupted; final output is only moved into the assets directory
+when successful. Download only media that you are authorized to use.
+
+## Verification
+
+The included `tests/smoke.ps1` is an offline Windows smoke test for the published
+executable. No Roblox session or external downloads are needed. Live Roblox
+responses and the interactive Windows renderer still require testing with your
+own environment and authorized account; API error codes and restrictions can vary.
